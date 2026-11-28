@@ -383,6 +383,13 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	}
 
 	if (alloc_args.drm_format == 0) {
+		/* AMD GPUs from GFX9 on (radeonsi) import a linear plane only when its pitch is a multiple
+		 * of 256 bytes, and YV12's chroma stride is half the luma stride: a 1280 pixel wide video
+		 * frame had a 640 byte chroma stride, SurfaceFlinger could not make a texture of it and
+		 * aborted. A luma stride that is a multiple of 512 keeps YV12's layout and suits every GPU,
+		 * as minigbm's amdgpu backend does it. */
+		if (format == DRM_FORMAT_YVU420_ANDROID)
+			alloc_args.width = ALIGN(alloc_args.width, 512);
 		/* Always use linear for spoofed format allocations. */
 		drv_bo_from_format(bo, alloc_args.width, 1, alloc_args.height, format);
 		bo_layout_ready = true;
