@@ -394,6 +394,13 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		 * as minigbm's amdgpu backend does it. */
 		if (format == DRM_FORMAT_YVU420_ANDROID)
 			alloc_args.width = ALIGN(alloc_args.width, 512);
+		/* NV12 (camera preview, flexible YUV) has the same problem: the interleaved UV
+		 * plane has the luma stride, so a 640 pixel wide frame had a 640 byte pitch on both
+		 * planes and radeonsi could not import it as an EGLImage ("Could not create EGL
+		 * image", SurfaceFlinger abort). A multiple of 256 bytes fixes both pitches and
+		 * keeps the UV plane offset (stride * height) aligned. */
+		if (format == DRM_FORMAT_NV12)
+			alloc_args.width = ALIGN(alloc_args.width, 256);
 		/* Always use linear for spoofed format allocations. */
 		drv_bo_from_format(bo, alloc_args.width, 1, alloc_args.height, format);
 		bo_layout_ready = true;
