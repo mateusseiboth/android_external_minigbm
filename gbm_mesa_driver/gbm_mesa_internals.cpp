@@ -301,6 +301,10 @@ struct GbmMesaBoPriv {
 	uint32_t map_stride = 0;
 	UniqueFd fds[DRV_MAX_PLANES];
 	struct gbm_bo *gbm_bo = nullptr;
+	/* The size gbm_bo was imported with: a 1D buffer becomes a 4096 wide R8 texture, and a map
+	 * has to stay inside it. */
+	int gbm_width = 0;
+	int gbm_height = 0;
 };
 
 static bool unmask64(uint64_t *value, uint64_t mask)
@@ -510,6 +514,8 @@ static int gbm_mesa_gbm_bo_import(struct bo *bo)
 	}
 
 	priv->drv = drv;
+	priv->gbm_width = s_width;
+	priv->gbm_height = s_height;
 	int fd = priv->fds[0].Get();
 	priv->gbm_bo = wr->import(drv->gbm_dev, fd, s_width, s_height, s_stride,
 				  bo->meta.format_modifier, s_format);
@@ -558,15 +564,9 @@ void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 
 	void *buf = MAP_FAILED;
 
-	uint32_t s_format = bo->meta.format;
-	int s_width = bo->meta.width;
-	int s_height = bo->meta.height;
-	if (wr->get_gbm_format(s_format) == 0) {
-		s_width = bo->meta.total_size;
-		s_height = 1;
-	}
-
-	wr->map(priv->gbm_bo, s_width, s_height, &buf, &vma->priv);
+	/* Map the texture as it was imported: a YV12 or BLOB buffer is a 4096 wide R8 texture, and
+	 * a total_size x 1 region falls outside it, so Mesa refused the map. */
+	wr->map(priv->gbm_bo, priv->gbm_width, priv->gbm_height, &buf, &vma->priv);
 
 	return buf;
 }

@@ -136,7 +136,7 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 
 		addr = gbm_bo_map(bo, 0, 0, args->width, args->height, flags, &args->out_map_stride,
 				  &map_data);
-		if (addr == MAP_FAILED) {
+		if (!addr) {
 			ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
 		} else {
 			gbm_bo_unmap(bo, map_data);
@@ -181,8 +181,11 @@ static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_dat
 
 	uint32_t stride = 0;
 	*addr = gbm_bo_map(bo, 0, 0, w, h, flags, &stride, map_data);
-	if (addr == MAP_FAILED) {
+	/* gbm_bo_map returns NULL on failure, and minigbm only checks for MAP_FAILED: a NULL went
+	 * up as a valid mapping and lockYCbCr handed out a NULL luma plane (green video). */
+	if (!*addr) {
 		ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
+		*addr = MAP_FAILED;
 	}
 }
 
