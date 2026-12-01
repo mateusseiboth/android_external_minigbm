@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <log/log.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #define ARRAY_SIZE(A) (sizeof(A) / sizeof(*(A)))
 #define DRM_TO_GBM_FORMAT(A)                                                                       \
@@ -108,6 +109,11 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 	/* Buffer is now handled through the system via out_fd, we can now destroy gbm_mesa bo */
 	gbm_bo_destroy(bo);
 
+	if (args->out_fd < 0) {
+		ALOGE("Unable to export the BO, size=%dx%d", args->width, args->height);
+		return -EINVAL;
+	}
+
 #if defined(__x86_64__) || defined(__i386__)
 	if (args->needs_map_stride) {
 		/* At least on Intel and nouveau the map_stride after calling gbm_create is
@@ -129,6 +135,7 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 		bo = gbm_bo_import(args->gbm, GBM_BO_IMPORT_FD_MODIFIER, &data, 0);
 		if (!bo) {
 			ALOGE("Failed to import BO during map_stride query");
+			close(args->out_fd);
 			return -EINVAL;
 		}
 

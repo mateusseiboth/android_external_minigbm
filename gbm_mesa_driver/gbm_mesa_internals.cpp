@@ -465,8 +465,11 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 
 	auto priv = new GbmMesaBoPriv();
 	bo->inode = drv_get_inode(alloc_args.out_fd);
-	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		priv->fds[plane] = UniqueFd(alloc_args.out_fd);
+	/* Each plane closes its own descriptor: the same one in all of them would be closed as many
+	 * times, taking what another thread had just opened with that number. */
+	priv->fds[0] = UniqueFd(alloc_args.out_fd);
+	for (size_t plane = 1; plane < bo->meta.num_planes; plane++) {
+		priv->fds[plane] = UniqueFd(dup(alloc_args.out_fd));
 	}
 
 	priv->map_stride = alloc_args.out_map_stride;
