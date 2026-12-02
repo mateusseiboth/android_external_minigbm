@@ -107,6 +107,8 @@ struct GbmMesaDriver {
 
 	UniqueFd gbm_node_fd;
 	UniqueFd gpu_node_fd;
+	/* The GPU is Intel's (i915), whose media engine needs Y-tiled NV12 to decode into. */
+	bool is_i915 = false;
 };
 
 struct GbmMesaDriverPriv {
@@ -263,6 +265,12 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 			return nullptr;
 		}
 
+		drmVersionPtr version = drmGetVersion(gbm_mesa_drv->gbm_node_fd.Get());
+		if (version) {
+			gbm_mesa_drv->is_i915 = std::string(version->name) == "i915";
+			drmFreeVersion(version);
+		}
+
 		gbm_mesa_drv->gbm_dev =
 		    gbm_mesa_drv->wrapper->dev_create(gbm_mesa_drv->gbm_node_fd.Get());
 		if (!gbm_mesa_drv->gbm_dev) {
@@ -328,6 +336,63 @@ static bool is_format_supported(uint32_t format)
 	       std::end(supported_formats);
 }
 
+/*
+ * Intel's media engine (iHD) writes decoded NV12 Y-tiled whatever the buffer's modifier says: into a
+ * linear buffer the picture came out as stripes with seams every 512 pixels (#62). On i915 a decoder's
+ * NV12 is a Y-tiled R8 texture as wide as the pitch, the chroma plane starting at a tile row (32 lines),
+ * and the modifier tells every reader (iHD, Mesa, the display) the same layout. Buffers the CPU maps
+ * stay linear: the mapper imports them as plain textures.
+ */
+static bool is_ytiled_nv12(const GbmMesaDriver &drv, uint32_t format, uint64_t use_flags)
+{
+	return drv.is_i915 && format == DRM_FORMAT_NV12 && (use_flags & BO_USE_HW_VIDEO_DECODER) &&
+	       !(use_flags & (BO_USE_HW_VIDEO_ENCODER | BO_USE_SW_MASK));
+}
+
+static int create_ytiled_nv12(const std::shared_ptr<GbmMesaDriver> &drv, struct bo *bo,
+			      uint32_t width, uint32_t height)
+{
+	const uint32_t luma_rows = ALIGN(height, 32);
+	const uint32_t chroma_rows = ALIGN(DIV_ROUND_UP(height, 2), 32);
+	struct alloc_args args = {
+		.gbm = drv->gbm_dev,
+		.width = ALIGN(width, 128),
+		.height = luma_rows + chroma_rows,
+		.drm_format = DRM_FORMAT_R8,
+		.use_modifier = true,
+		.modifier = I915_FORMAT_MOD_Y_TILED,
+	};
+	int err = drv->wrapper->alloc(&args);
+	if (err)
+		return err;
+	if (args.out_modifier != I915_FORMAT_MOD_Y_TILED) {
+		close(args.out_fd);
+		return -EINVAL;
+	}
+
+	const uint32_t stride = args.out_stride;
+	bo->meta.num_planes = 2;
+	bo->meta.strides[0] = bo->meta.strides[1] = stride;
+	bo->meta.offsets[0] = 0;
+	bo->meta.sizes[0] = stride * luma_rows;
+	bo->meta.offsets[1] = bo->meta.sizes[0];
+	bo->meta.sizes[1] = stride * chroma_rows;
+	bo->meta.total_size = bo->meta.sizes[0] + bo->meta.sizes[1];
+	bo->meta.format_modifier = args.out_modifier;
+
+	auto priv = new GbmMesaBoPriv();
+	bo->inode = drv_get_inode(args.out_fd);
+	priv->fds[0] = UniqueFd(args.out_fd);
+	priv->fds[1] = UniqueFd(dup(args.out_fd));
+	priv->map_stride = 0;
+	bo->priv = priv;
+	priv->drv = drv;
+
+	drv_logv("Allocate buffer: NV12 %dx%d Y-tiled, stride %d, total_size: %zu", width, height,
+		 stride, bo->meta.total_size);
+	return 0;
+}
+
 int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
 			uint64_t use_flags, bool test_only)
 {
@@ -355,6 +420,14 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	}
 
 	auto wr = drv->wrapper;
+
+	if (!test_only && is_ytiled_nv12(*drv, format, use_flags)) {
+		err = create_ytiled_nv12(drv, bo, width, height);
+		if (err == 0)
+			return 0;
+		drv_logi("Y-tiled NV12 %dx%d not allocated (%d), allocating it linear", width, height,
+			 err);
+	}
 
 	bool sw_mask = unmask64(&use_flags, BO_USE_SW_MASK);
 

@@ -29,6 +29,9 @@ struct alloc_args {
 	bool use_scanout;
 	bool force_linear;
 	bool needs_map_stride;
+	/* Allocate with this one modifier (gbm_bo_create_with_modifiers2) instead of GBM's choice. */
+	bool use_modifier;
+	uint64_t modifier;
 	int out_fd;
 	uint32_t out_stride;
 	uint64_t out_modifier;

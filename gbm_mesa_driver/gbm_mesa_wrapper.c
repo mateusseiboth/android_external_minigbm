@@ -91,7 +91,11 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 	if (args->use_scanout)
 		usage |= GBM_BO_USE_SCANOUT;
 
-	bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format, usage);
+	if (args->use_modifier)
+		bo = gbm_bo_create_with_modifiers2(args->gbm, args->width, args->height, gbm_format,
+						   &args->modifier, 1, usage & ~GBM_BO_USE_LINEAR);
+	else
+		bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format, usage);
 
 	if (!bo) {
 		ALOGE("Unable to create BO, size=%dx%d, fmt=%d", args->width, args->height,
