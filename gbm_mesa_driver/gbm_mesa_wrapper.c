@@ -23,8 +23,18 @@
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <log/log.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+/*
+ * Mesa's gbm device keeps one DRI context for mapping, and gbm and that context are not
+ * thread-safe. The allocator service answers on several binder threads, and cros_gralloc does not
+ * hold its lock around drv_bo_create: two windows opening at once (a Linux app's window and its
+ * splash screen) mapped buffers on the same context together and iris crashed in dri_flush. The
+ * allocator died, SurfaceFlinger with it, and Android restarted. Every call into gbm takes turns.
+ */
+static pthread_mutex_t gbm_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define ARRAY_SIZE(A) (sizeof(A) / sizeof(*(A)))
 #define DRM_TO_GBM_FORMAT(A)                                                                       \
@@ -79,7 +89,7 @@ static void gbm_mesa_dev_destroy(struct gbm_device *gbm)
 }
 
 // ALLOCATOR_ONLY!
-static int gbm_mesa_alloc(struct alloc_args *args)
+static int alloc_unlocked(struct alloc_args *args)
 {
 	struct gbm_bo *bo = NULL;
 
@@ -160,6 +170,14 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 	return 0;
 }
 
+static int gbm_mesa_alloc(struct alloc_args *args)
+{
+	pthread_mutex_lock(&gbm_lock);
+	int ret = alloc_unlocked(args);
+	pthread_mutex_unlock(&gbm_lock);
+	return ret;
+}
+
 // MAPPER ONLY!
 static struct gbm_bo *gbm_import(struct gbm_device *gbm, int buf_fd, uint32_t width,
 				 uint32_t height, uint32_t stride, uint64_t modifier,
@@ -176,14 +194,18 @@ static struct gbm_bo *gbm_import(struct gbm_device *gbm, int buf_fd, uint32_t wi
 		.modifier = modifier,
 	};
 
+	pthread_mutex_lock(&gbm_lock);
 	bo = gbm_bo_import(gbm, GBM_BO_IMPORT_FD_MODIFIER, &data, 0);
+	pthread_mutex_unlock(&gbm_lock);
 
 	return bo;
 }
 
 static void gbm_free(struct gbm_bo *bo)
 {
+	pthread_mutex_lock(&gbm_lock);
 	gbm_bo_destroy(bo);
+	pthread_mutex_unlock(&gbm_lock);
 }
 
 static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_data)
@@ -191,7 +213,9 @@ static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_dat
 	int flags = GBM_BO_TRANSFER_READ | GBM_BO_TRANSFER_WRITE;
 
 	uint32_t stride = 0;
+	pthread_mutex_lock(&gbm_lock);
 	*addr = gbm_bo_map(bo, 0, 0, w, h, flags, &stride, map_data);
+	pthread_mutex_unlock(&gbm_lock);
 	/* gbm_bo_map returns NULL on failure, and minigbm only checks for MAP_FAILED: a NULL went
 	 * up as a valid mapping and lockYCbCr handed out a NULL luma plane (green video). */
 	if (!*addr) {
@@ -202,7 +226,9 @@ static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_dat
 
 static void gbm_unmap(struct gbm_bo *bo, void *map_data)
 {
+	pthread_mutex_lock(&gbm_lock);
 	gbm_bo_unmap(bo, map_data);
+	pthread_mutex_unlock(&gbm_lock);
 }
 
 struct gbm_ops gbm_ops = {
