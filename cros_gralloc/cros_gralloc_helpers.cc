@@ -120,7 +120,9 @@ uint64_t cros_gralloc_convert_usage(uint64_t usage)
 	/* HWC wants to use display hardware, but can defer to OpenGL. */
 	handle_usage(&usage, GRALLOC_USAGE_HW_COMPOSER, &use_flags,
 		     BO_USE_SCANOUT | BO_USE_TEXTURE);
-#ifdef DRMHWC_ON_VIRTGPU
+#if defined(DRMHWC_ON_VIRTGPU) || defined(DRV_EXTERNAL)
+	/* gbm_mesa (DRV_EXTERNAL) keeps it only when another GPU has displays too: see
+	 * gbm_mesa_resolve_format_and_use_flags. */
 	handle_usage(&usage, GRALLOC_USAGE_HW_FB, &use_flags, BO_USE_LINEAR);
 #else
 	handle_usage(&usage, GRALLOC_USAGE_HW_FB, &use_flags, BO_USE_NONE);
