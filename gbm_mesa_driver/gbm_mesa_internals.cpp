@@ -35,6 +35,7 @@ extern "C" {
 #include <gbm.h>
 #include <glob.h>
 #include <iterator>
+#include <set>
 #include <linux/dma-buf.h>
 #include <log/log.h>
 #include <stdlib.h>
@@ -61,11 +62,45 @@ struct gbm_ops *get_gbm_ops();
 }
 #endif
 
+/*
+ * Whether connectors of two DRM devices exist (/sys/class/drm/cardN-<connector>): a laptop with its
+ * panel on the integrated GPU and the HDMI port on the discrete one.
+ */
+static bool has_displays_on_two_gpus()
+{
+	static const bool two_gpus = [] {
+		const std::string prefix = "/sys/class/drm/";
+		std::set<std::string> cards;
+		glob_t connectors;
+		memset(&connectors, 0, sizeof(connectors));
+		if (glob("/sys/class/drm/card*-*", 0, NULL, &connectors) == 0) {
+			for (size_t i = 0; i < connectors.gl_pathc; ++i) {
+				std::string path(connectors.gl_pathv[i]);
+				cards.insert(path.substr(0, path.find('-', prefix.size())));
+			}
+		}
+		globfree(&connectors);
+		if (cards.size() > 1)
+			drv_logi("Displays on %zu GPUs: client targets are linear\n", cards.size());
+		return cards.size() > 1;
+	}();
+	return two_gpus;
+}
+
 void gbm_mesa_resolve_format_and_use_flags(struct driver *drv, uint32_t format, uint64_t use_flags,
 					   uint32_t *out_format, uint64_t *out_use_flags)
 {
 	*out_format = format;
 	*out_use_flags = use_flags;
+	/*
+	 * BO_USE_LINEAR comes here only from a client target (GRALLOC_USAGE_HW_FB, see
+	 * cros_gralloc_convert_usage). drm_hwcomposer shows a display of another GPU than the
+	 * renderer's by copying the client target with the CPU into a buffer of that GPU, and
+	 * the CPU reads no tiled layout. With displays on one GPU only, the client target keeps
+	 * the GPU's own layout.
+	 */
+	if ((use_flags & BO_USE_LINEAR) && !has_displays_on_two_gpus())
+		*out_use_flags &= ~BO_USE_LINEAR;
 	switch (format) {
 	case DRM_FORMAT_FLEX_IMPLEMENTATION_DEFINED:
 		/* Camera subsystem requires NV12. */
@@ -180,10 +215,29 @@ int open_drm_dev(bool card_node, std::function<bool(int, bool, std::string)> fou
 static std::array<std::string, 6> separate_dc_gpu_list = { "v3d",      "vc4",  "etnaviv",
 							   "panfrost", "lima", "freedreno" };
 
+/*
+ * Whether the firmware showed its screen on this GPU (PCI boot_vga): on a laptop, the
+ * integrated GPU that drives the panel.
+ */
+static bool is_boot_vga(int fd)
+{
+	struct stat st;
+	if (fstat(fd, &st) != 0)
+		return false;
+
+	char path[96];
+	snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device/boot_vga", major(st.st_rdev),
+		 minor(st.st_rdev));
+	UniqueFd file(open(path, O_RDONLY | O_CLOEXEC));
+	char value = 0;
+	return file && read(file.Get(), &value, 1) == 1 && value == '1';
+}
+
 static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 {
 	UniqueFd gpu_fd;
 	bool separate_dc = false;
+	bool gpu_is_boot_vga = false;
 	std::string gpu_name;
 
 	open_drm_dev(false, [&](int fd, bool is_kms, std::string drm_name) -> bool {
@@ -194,8 +248,20 @@ static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 			if (drm_name == std::string(name))
 				separate_dc = true;
 		}
+
+		/*
+		 * With two GPUs, the boot VGA one renders, else the first render node, as Mesa's
+		 * EGL and drm_hwcomposer choose it. The last render node used to win: on a laptop
+		 * with nouveau after i915 every buffer had NVIDIA's tiled layout, which the panel
+		 * on i915 cannot scan out.
+		 */
+		const bool boot_vga = is_boot_vga(fd);
+		if (gpu_fd && !separate_dc && (gpu_is_boot_vga || !boot_vga))
+			return false;
+
 		gpu_fd = UniqueFd(fd);
 		gpu_name = drm_name;
+		gpu_is_boot_vga = boot_vga;
 
 		return true;
 	});
@@ -430,6 +496,8 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	}
 
 	bool sw_mask = unmask64(&use_flags, BO_USE_SW_MASK);
+	/* A client target with displays on two GPUs (gbm_mesa_resolve_format_and_use_flags). */
+	bool linear = unmask64(&use_flags, BO_USE_LINEAR);
 
 	struct alloc_args alloc_args = {
 		.gbm = drv->gbm_dev,
@@ -437,7 +505,7 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		.height = height,
 		.drm_format = wr->get_gbm_format(format) ? format : 0,
 		.use_scanout = unmask64(&use_flags, BO_USE_SCANOUT | BO_USE_CURSOR),
-		.force_linear = sw_mask,
+		.force_linear = sw_mask || linear,
 		.needs_map_stride = sw_mask,
 	};
 
