@@ -45,6 +45,8 @@ extern "C" {
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
 #include <vector>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -180,15 +182,77 @@ int open_drm_dev(bool card_node, std::function<bool(int, bool, std::string)> fou
 static std::array<std::string, 6> separate_dc_gpu_list = { "v3d",      "vc4",  "etnaviv",
 							   "panfrost", "lima", "freedreno" };
 
+static bool is_internal_panel(uint32_t connector_type)
+{
+	return connector_type == DRM_MODE_CONNECTOR_eDP || connector_type == DRM_MODE_CONNECTOR_LVDS ||
+	       connector_type == DRM_MODE_CONNECTOR_DSI;
+}
+
+static bool has_connected_panel(int fd)
+{
+	auto res = drmModeGetResources(fd);
+	if (!res)
+		return false;
+
+	bool found = false;
+	for (int i = 0; i < res->count_connectors && !found; ++i) {
+		auto connector = drmModeGetConnector(fd, res->connectors[i]);
+		if (!connector)
+			continue;
+		found = is_internal_panel(connector->connector_type) &&
+			connector->connection == DRM_MODE_CONNECTED;
+		drmModeFreeConnector(connector);
+	}
+
+	drmModeFreeResources(res);
+	return found;
+}
+
+/*
+ * The render node of the GPU that drives the laptop's own panel, empty when no card has one
+ * connected. On a hybrid laptop (Intel i915 on the panel, an AMD card next to it) the last render
+ * node is the AMD one: buffers allocated there are tiled for that GPU and the Intel display engine
+ * scans them out as bands of garbage (#192). A MacBook with gmux keeps its panel on the Radeon
+ * (#168), which is the last node too, so it is unchanged.
+ */
+static std::string find_panel_render_node()
+{
+	std::string render_node;
+
+	open_drm_dev(true, [&](int fd, bool is_kms, std::string) -> bool {
+		if (!render_node.empty() || !is_kms || !has_connected_panel(fd))
+			return false;
+
+		char *name = drmGetRenderDeviceNameFromFd(fd);
+		if (!name)
+			return false;
+
+		render_node = name;
+		free(name);
+		return false;
+	});
+
+	return render_node;
+}
+
 static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 {
 	UniqueFd gpu_fd;
 	bool separate_dc = false;
 	std::string gpu_name;
+	const std::string panel_node = find_panel_render_node();
 
 	open_drm_dev(false, [&](int fd, bool is_kms, std::string drm_name) -> bool {
 		if (separate_dc)
 			return false;
+
+		if (!panel_node.empty()) {
+			char *name = drmGetRenderDeviceNameFromFd(fd);
+			bool is_panel_gpu = name && panel_node == name;
+			free(name);
+			if (!is_panel_gpu)
+				return false;
+		}
 
 		for (const auto &name : separate_dc_gpu_list) {
 			if (drm_name == std::string(name))
@@ -202,7 +266,7 @@ static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 
 	*out_gpu_fd = std::move(gpu_fd);
 
-	drv_logi("Found GPU %s\n", gpu_name.c_str());
+	drv_logi("Found GPU %s (panel node \"%s\")\n", gpu_name.c_str(), panel_node.c_str());
 
 	return separate_dc;
 }
