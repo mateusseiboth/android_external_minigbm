@@ -111,6 +111,9 @@ struct GbmMesaDriver {
 	UniqueFd gpu_node_fd;
 	/* The GPU is Intel's (i915), whose media engine needs Y-tiled NV12 to decode into. */
 	bool is_i915 = false;
+	/* No render node, only a KMS card (safe graphics: nomodeset leaves simpledrm): Mesa's gbm
+	 * allocates dumb buffers (kms_swrast) and every process draws with softpipe. */
+	bool is_software = false;
 };
 
 struct GbmMesaDriverPriv {
@@ -271,6 +274,33 @@ static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 	return separate_dc;
 }
 
+/*
+ * The KMS card of a PC with no render node. With nomodeset (the "safe graphics" entry) the GPU
+ * drivers do not load and simpledrm, on the firmware's framebuffer, is the only DRM device: every
+ * allocation failed ("Unable to find or open DRM node") and SurfaceFlinger aborted on "output
+ * buffer not gpu writeable" in a loop (#192, #209). Mesa's gbm on that card falls back to
+ * kms_swrast, whose dumb buffers every process can map. Opening a card with no master makes this
+ * process its master; the composer needs it, so it is dropped.
+ */
+static UniqueFd open_kms_only_node()
+{
+	UniqueFd kms_fd;
+
+	open_drm_dev(true, [&](int fd, bool is_kms, std::string drm_name) -> bool {
+		if (!is_kms || kms_fd)
+			return false;
+
+		kms_fd = UniqueFd(fd);
+		drv_logi("No render node: software buffers on %s\n", drm_name.c_str());
+		return true;
+	});
+
+	if (kms_fd)
+		drmDropMaster(kms_fd.Get());
+
+	return kms_fd;
+}
+
 static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver *drv,
 								  bool mapper_sphal)
 {
@@ -298,8 +328,11 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 			else
 				drv_loge(
 				    "Unable to find/open /dev/card node with KMS capabilities.\n");
-		} else {
+		} else if (gbm_mesa_drv->gpu_node_fd) {
 			gbm_mesa_drv->gbm_node_fd = UniqueFd(dup(gbm_mesa_drv->gpu_node_fd.Get()));
+		} else {
+			gbm_mesa_drv->gbm_node_fd = open_kms_only_node();
+			gbm_mesa_drv->is_software = static_cast<bool>(gbm_mesa_drv->gbm_node_fd);
 		}
 
 		if (!gbm_mesa_drv->gbm_node_fd) {
@@ -471,6 +504,20 @@ static int create_tiled_nv12(const std::shared_ptr<GbmMesaDriver> &drv, struct b
 	return 0;
 }
 
+/*
+ * softpipe maps an imported buffer with a pitch of its own, the row rounded up to 64 bytes, and
+ * ignores the buffer's (Mesa's dri_sw winsys). Dumb buffers are packed: a 1366 pixel row is 5464
+ * bytes and softpipe reads 5504, so the picture would slant. Rows of a multiple of 64 bytes keep
+ * both the same.
+ */
+static uint32_t align_width_for_softpipe(uint32_t format, uint32_t width)
+{
+	const uint32_t cpp = drv_bytes_per_pixel_from_format(format, 0);
+	if (cpp == 0 || 64 % cpp != 0)
+		return width;
+	return ALIGN(width, 64 / cpp);
+}
+
 int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
 			uint64_t use_flags, bool test_only)
 {
@@ -536,6 +583,9 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		alloc_args.use_scanout = true;
 		alloc_args.width = ALIGN(alloc_args.width, 32);
 	}
+
+	if (drv->is_software && alloc_args.drm_format != 0)
+		alloc_args.width = align_width_for_softpipe(format, alloc_args.width);
 
 	if (alloc_args.drm_format == 0) {
 		/* AMD GPUs from GFX9 on (radeonsi) import a linear plane only when its pitch is a multiple
