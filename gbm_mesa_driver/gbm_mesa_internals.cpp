@@ -48,6 +48,7 @@ extern "C" {
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <vector>
+#include <vmwgfx_drm.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -240,6 +241,25 @@ static std::string find_panel_render_node()
 	return render_node;
 }
 
+/*
+ * A render node that cannot render: VMware's SVGA (vmwgfx) with the VM's 3D acceleration off, as
+ * VirtualBox's VMSVGA has it unless 3D is ticked (#211). Mesa's gbm on it falls back to
+ * kms_swrast, whose dumb buffers a render node cannot create, and every allocation failed. Such a
+ * PC draws in software on its KMS card, as one with no render node does (open_kms_only_node).
+ */
+static bool is_render_node_without_3d(int fd, const std::string &drm_name)
+{
+	if (drm_name != "vmwgfx")
+		return false;
+
+	struct drm_vmw_getparam_arg arg = {};
+	arg.param = DRM_VMW_PARAM_3D;
+	if (drmCommandWriteRead(fd, DRM_VMW_GET_PARAM, &arg, sizeof(arg)) != 0)
+		return false;
+
+	return arg.value == 0;
+}
+
 static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 {
 	UniqueFd gpu_fd;
@@ -250,6 +270,11 @@ static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 	open_drm_dev(false, [&](int fd, bool is_kms, std::string drm_name) -> bool {
 		if (separate_dc)
 			return false;
+
+		if (is_render_node_without_3d(fd, drm_name)) {
+			drv_logi("%s has no 3D: software buffers on its KMS card\n", drm_name.c_str());
+			return false;
+		}
 
 		if (!panel_node.empty()) {
 			char *name = drmGetRenderDeviceNameFromFd(fd);
