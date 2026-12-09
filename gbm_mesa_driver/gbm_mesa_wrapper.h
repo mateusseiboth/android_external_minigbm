@@ -29,6 +29,8 @@ struct alloc_args {
 	bool use_scanout;
 	bool force_linear;
 	bool needs_map_stride;
+	/* Fill the new buffer with zeros (transparent), through a map. */
+	bool clear;
 	/* Allocate with this one modifier (gbm_bo_create_with_modifiers2) instead of GBM's choice. */
 	bool use_modifier;
 	uint64_t modifier;
