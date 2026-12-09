@@ -509,40 +509,13 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 
 	bool sw_mask = unmask64(&use_flags, BO_USE_SW_MASK);
 
-	/* The mouse pointer's buffer as big as the cursor plane takes (DRM_CAP_CURSOR_WIDTH and
-	 * _HEIGHT), as minigbm's i915, xe and virtgpu backends do: Android draws the pointer in the
-	 * top left corner and the composer shows the whole buffer (its stride and size) on the
-	 * plane. nouveau's cursor plane takes only a square of 32 or 64 pixels: the pointer at its
-	 * own size failed the composer's test on every frame, and the GPU redrew the whole screen
-	 * on every move of the mouse (#229). A pointer larger than the plane keeps its size and is
-	 * drawn by the GPU. Only on nouveau for now: the other drivers keep their tested path. */
-	bool cursor = false;
-	if (use_flags & BO_USE_CURSOR) {
-		int fd = drv->gbm_node_fd.Get();
-		drmVersionPtr version = drmGetVersion(fd);
-		cursor = version && version->name && !strcmp(version->name, "nouveau");
-		drmFreeVersion(version);
-	}
-	if (cursor) {
-		uint64_t cursor_width = 0;
-		uint64_t cursor_height = 0;
-		int fd = drv->gbm_node_fd.Get();
-		if (!drmGetCap(fd, DRM_CAP_CURSOR_WIDTH, &cursor_width) &&
-		    !drmGetCap(fd, DRM_CAP_CURSOR_HEIGHT, &cursor_height) &&
-		    width <= cursor_width && height <= cursor_height) {
-			width = cursor_width;
-			height = cursor_height;
-		}
-	}
-
 	struct alloc_args alloc_args = {
 		.gbm = drv->gbm_dev,
 		.width = width,
 		.height = height,
 		.drm_format = wr->get_gbm_format(format) ? format : 0,
 		.use_scanout = unmask64(&use_flags, BO_USE_SCANOUT | BO_USE_CURSOR),
-		/* Cursor planes scan out linear buffers only. */
-		.force_linear = sw_mask || cursor,
+		.force_linear = sw_mask,
 		.needs_map_stride = sw_mask,
 	};
 
