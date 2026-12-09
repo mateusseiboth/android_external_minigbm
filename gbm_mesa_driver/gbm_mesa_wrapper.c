@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <log/log.h>
 #include <pthread.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -129,7 +130,7 @@ static int alloc_unlocked(struct alloc_args *args)
 	}
 
 #if defined(__x86_64__) || defined(__i386__)
-	if (args->needs_map_stride) {
+	if (args->needs_map_stride || args->clear) {
 		/* At least on Intel and nouveau the map_stride after calling gbm_create is
 		 * different from map_stride after calling gbm_import, We care only about map_stride
 		 * after importing. Issue does not affect arm systems. */
@@ -160,6 +161,8 @@ static int alloc_unlocked(struct alloc_args *args)
 		if (!addr) {
 			ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
 		} else {
+			if (args->clear)
+				memset(addr, 0, (size_t)args->out_map_stride * args->height);
 			gbm_bo_unmap(bo, map_data);
 		}
 
