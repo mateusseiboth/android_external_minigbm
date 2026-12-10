@@ -26,6 +26,7 @@ extern "C" {
 #include "drv_priv.h"
 #include "util.h"
 #include <algorithm>
+#include <set>
 #include <array>
 #include <functional>
 #include <cutils/properties.h>
@@ -64,11 +65,21 @@ struct gbm_ops *get_gbm_ops();
 }
 #endif
 
+static bool has_screens_on_two_gpus();
+
 void gbm_mesa_resolve_format_and_use_flags(struct driver *drv, uint32_t format, uint64_t use_flags,
 					   uint32_t *out_format, uint64_t *out_use_flags)
 {
 	*out_format = format;
 	*out_use_flags = use_flags;
+	/*
+	 * BO_USE_LINEAR comes here only from a client target (GRALLOC_USAGE_HW_FB, see
+	 * cros_gralloc_convert_usage). drm_hwcomposer shows a screen of another GPU than the one that
+	 * renders (the panel's GPU, find_panel_render_node) by copying the client target into a buffer
+	 * of that GPU, and the copy reads no tiled layout. Otherwise it keeps the GPU's own layout.
+	 */
+	if ((use_flags & BO_USE_LINEAR) && !has_screens_on_two_gpus())
+		*out_use_flags &= ~BO_USE_LINEAR;
 	switch (format) {
 	case DRM_FORMAT_FLEX_IMPLEMENTATION_DEFINED:
 		/* Camera subsystem requires NV12. */
@@ -212,6 +223,43 @@ static bool has_connected_panel(int fd)
 
 	drmModeFreeResources(res);
 	return found;
+}
+
+static bool has_connected_screen(int fd)
+{
+	auto res = drmModeGetResources(fd);
+	if (!res)
+		return false;
+
+	bool found = false;
+	for (int i = 0; i < res->count_connectors && !found; ++i) {
+		auto connector = drmModeGetConnector(fd, res->connectors[i]);
+		if (!connector)
+			continue;
+		found = connector->connection == DRM_MODE_CONNECTED;
+		drmModeFreeConnector(connector);
+	}
+
+	drmModeFreeResources(res);
+	return found;
+}
+
+/*
+ * Whether connected screens hang on two DRM devices: a laptop whose panel is on the integrated GPU
+ * and whose HDMI port, with a monitor, is on the discrete one. Asked at every allocation of a
+ * client target, which is rare, so a monitor plugged in later is seen.
+ */
+static bool has_screens_on_two_gpus()
+{
+	int cards = 0;
+
+	open_drm_dev(true, [&](int fd, bool is_kms, std::string) -> bool {
+		if (is_kms && has_connected_screen(fd))
+			++cards;
+		return false;
+	});
+
+	return cards > 1;
 }
 
 /*
@@ -625,6 +673,8 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	}
 
 	bool sw_mask = unmask64(&use_flags, BO_USE_SW_MASK);
+	/* A client target with screens on two GPUs (gbm_mesa_resolve_format_and_use_flags). */
+	bool linear = unmask64(&use_flags, BO_USE_LINEAR);
 
 	/* The mouse pointer's buffer as big as nouveau's cursor plane takes (#229). */
 	bool cursor = get_nouveau_cursor_size(*drv, use_flags, &width, &height);
@@ -636,7 +686,7 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		.drm_format = wr->get_gbm_format(format) ? format : 0,
 		.use_scanout = unmask64(&use_flags, BO_USE_SCANOUT | BO_USE_CURSOR),
 		/* Cursor planes scan out linear buffers only. */
-		.force_linear = sw_mask || cursor,
+		.force_linear = sw_mask || cursor || linear,
 		.needs_map_stride = sw_mask,
 		/* Android draws the pointer in the top left corner only: the rest of the plane's
 		 * square is shown too and must be transparent, not what was left in video memory. */
