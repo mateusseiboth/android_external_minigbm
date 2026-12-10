@@ -684,7 +684,9 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		if (format == DRM_FORMAT_P010)
 			alloc_args.width = ALIGN(alloc_args.width, 128);
 		/* Always use linear for spoofed format allocations. */
-		drv_bo_from_format(bo, alloc_args.width, 1, alloc_args.height, format);
+		/* The stride is the first plane's, in bytes: P010 has two a pixel. */
+		drv_bo_from_format(bo, alloc_args.width * drv_bytes_per_pixel_from_format(format, 0),
+				   1, alloc_args.height, format);
 		bo_layout_ready = true;
 		bo->meta.total_size = ALIGN(bo->meta.total_size, size_align);
 		alloc_args.drm_format = DRM_FORMAT_R8;
