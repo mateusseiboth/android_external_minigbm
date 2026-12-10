@@ -452,7 +452,7 @@ static bool unmask64(uint64_t *value, uint64_t mask)
 static const uint32_t supported_formats[] = {
 	DRM_FORMAT_ARGB8888,	   DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_RGB565,	   DRM_FORMAT_BGR888,	DRM_FORMAT_NV12,     DRM_FORMAT_YVU420,
-	DRM_FORMAT_YVU420_ANDROID, DRM_FORMAT_R8,
+	DRM_FORMAT_YVU420_ANDROID, DRM_FORMAT_R8,	DRM_FORMAT_P010,
 };
 
 static bool is_format_supported(uint32_t format)
@@ -471,9 +471,12 @@ static bool is_format_supported(uint32_t format)
  */
 static const uint64_t kDecoderTilings[] = { I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED };
 
-static bool is_ytiled_nv12(const GbmMesaDriver &drv, uint32_t format, uint64_t use_flags)
+/* P010 (HEVC Main 10) is the same layout with two bytes a sample: rows as wide in bytes as twice the
+ * picture, planes at the same tile rows. */
+static bool is_ytiled_decoder_format(const GbmMesaDriver &drv, uint32_t format, uint64_t use_flags)
 {
-	return drv.is_i915 && format == DRM_FORMAT_NV12 && (use_flags & BO_USE_HW_VIDEO_DECODER) &&
+	return drv.is_i915 && (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) &&
+	       (use_flags & BO_USE_HW_VIDEO_DECODER) &&
 	       !(use_flags & (BO_USE_HW_VIDEO_ENCODER | BO_USE_SW_MASK));
 }
 
@@ -495,13 +498,14 @@ static int alloc_tiled_r8(const std::shared_ptr<GbmMesaDriver> &drv, struct allo
 }
 
 static int create_tiled_nv12(const std::shared_ptr<GbmMesaDriver> &drv, struct bo *bo,
-			     uint32_t width, uint32_t height)
+			     uint32_t width, uint32_t height, uint32_t format)
 {
 	const uint32_t luma_rows = ALIGN(height, 32);
 	const uint32_t chroma_rows = ALIGN(DIV_ROUND_UP(height, 2), 32);
+	const uint32_t luma_bytes = width * drv_bytes_per_pixel_from_format(format, 0);
 	struct alloc_args args = {
 		.gbm = drv->gbm_dev,
-		.width = ALIGN(width, 128),
+		.width = ALIGN(luma_bytes, 128),
 		.height = luma_rows + chroma_rows,
 		.drm_format = DRM_FORMAT_R8,
 	};
@@ -527,8 +531,9 @@ static int create_tiled_nv12(const std::shared_ptr<GbmMesaDriver> &drv, struct b
 	bo->priv = priv;
 	priv->drv = drv;
 
-	drv_logv("Allocate buffer: NV12 %dx%d tiled (modifier 0x%" PRIx64 "), stride %d, total_size: %zu", width, height,
-		 args.out_modifier, stride, bo->meta.total_size);
+	drv_logv("Allocate buffer: %s %dx%d tiled (modifier 0x%" PRIx64 "), stride %d, total_size: %zu",
+		 format == DRM_FORMAT_P010 ? "P010" : "NV12", width, height, args.out_modifier, stride,
+		 bo->meta.total_size);
 	return 0;
 }
 
@@ -611,12 +616,12 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 
 	auto wr = drv->wrapper;
 
-	if (!test_only && is_ytiled_nv12(*drv, format, use_flags)) {
-		err = create_tiled_nv12(drv, bo, width, height);
+	if (!test_only && is_ytiled_decoder_format(*drv, format, use_flags)) {
+		err = create_tiled_nv12(drv, bo, width, height, format);
 		if (err == 0)
 			return 0;
-		drv_logi("Tiled NV12 %dx%d not allocated (%d), allocating it linear", width, height,
-			 err);
+		drv_logi("Tiled %s %dx%d not allocated (%d), allocating it linear",
+			 format == DRM_FORMAT_P010 ? "P010" : "NV12", width, height, err);
 	}
 
 	bool sw_mask = unmask64(&use_flags, BO_USE_SW_MASK);
@@ -674,6 +679,10 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		 * keeps the UV plane offset (stride * height) aligned. */
 		if (format == DRM_FORMAT_NV12)
 			alloc_args.width = ALIGN(alloc_args.width, 256);
+		/* P010 is NV12 with two bytes a sample (and a pitch of twice the width): the same
+		 * 256 byte pitch is 128 pixels. HEVC Main 10 decodes into it. */
+		if (format == DRM_FORMAT_P010)
+			alloc_args.width = ALIGN(alloc_args.width, 128);
 		/* Always use linear for spoofed format allocations. */
 		drv_bo_from_format(bo, alloc_args.width, 1, alloc_args.height, format);
 		bo_layout_ready = true;
