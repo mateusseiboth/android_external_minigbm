@@ -57,7 +57,7 @@ struct gbm_ops {
 
 	void (*free)(struct gbm_bo *bo);
 
-	void (*map)(struct gbm_bo *bo, int w, int h, void **addr, void **map_data);
+	void (*map)(struct gbm_bo *bo, int w, int h, void **addr, void **map_data, uint32_t *stride);
 
 	void (*unmap)(struct gbm_bo *bo, void *map_data);
 };

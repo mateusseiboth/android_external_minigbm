@@ -519,7 +519,9 @@ static bool is_format_supported(uint32_t format)
  * frame (#215). On i915 a decoder's NV12 is a tiled R8 texture as wide as the pitch, the chroma plane
  * starting at a tile row (32 lines), and the modifier tells every reader (iHD, Mesa, the display) the
  * same layout. The tiling is Y up to Tiger Lake and Tile4 from Meteor Lake on, where Mesa refuses Y-tiled: both have 128 byte by 32 line tiles, so the layout below holds for both.
- * Buffers the CPU maps stay linear: the mapper imports them as plain textures.
+ * Buffers the CPU reads are tiled too (an app that takes the frames as ByteBuffers, #281): the
+ * mapper imports them as the R8 texture they are, and Mesa's map detiles it into rows of the same
+ * pitch, so the planes sit where the layout says. The decoder never wrote linear anyway.
  */
 static const uint64_t kDecoderTilings[] = { I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED };
 
@@ -528,8 +530,7 @@ static const uint64_t kDecoderTilings[] = { I915_FORMAT_MOD_4_TILED, I915_FORMAT
 static bool is_ytiled_decoder_format(const GbmMesaDriver &drv, uint32_t format, uint64_t use_flags)
 {
 	return drv.is_i915 && (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) &&
-	       (use_flags & BO_USE_HW_VIDEO_DECODER) &&
-	       !(use_flags & (BO_USE_HW_VIDEO_ENCODER | BO_USE_SW_MASK));
+	       (use_flags & BO_USE_HW_VIDEO_DECODER) && !(use_flags & BO_USE_HW_VIDEO_ENCODER);
 }
 
 static int alloc_tiled_r8(const std::shared_ptr<GbmMesaDriver> &drv, struct alloc_args *args)
@@ -924,7 +925,16 @@ void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 
 	/* Map the texture as it was imported: a YV12 or BLOB buffer is a 4096 wide R8 texture, and
 	 * a total_size x 1 region falls outside it, so Mesa refused the map. */
-	wr->map(priv->gbm_bo, priv->gbm_width, priv->gbm_height, &buf, &vma->priv);
+	uint32_t mapped_stride = 0;
+	wr->map(priv->gbm_bo, priv->gbm_width, priv->gbm_height, &buf, &vma->priv, &mapped_stride);
+	if (buf != MAP_FAILED) {
+		/* The tiled decoder buffer has no stride from its allocation: the map's is the one. */
+		if (priv->map_stride == 0)
+			priv->map_stride = mapped_stride;
+		if (mapped_stride != bo->meta.strides[0])
+			drv_loge("The map has a pitch of %u bytes, the buffer's layout says %u",
+				 mapped_stride, bo->meta.strides[0]);
+	}
 
 	return buf;
 }
