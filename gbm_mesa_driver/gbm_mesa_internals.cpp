@@ -128,9 +128,6 @@ struct GbmMesaDriver {
 	bool is_software = false;
 	/* The GPU is NVIDIA's on nouveau, whose cursor plane takes only its own square size. */
 	bool is_nouveau = false;
-	/* The GPU is AMD's on amdgpu, whose cursor plane takes a linear buffer as wide as its pitch, 64,
-	 * 128 or 256 pixels: the padding of a pointer's rows is shown too and must be transparent (#279). */
-	bool is_amdgpu = false;
 };
 
 struct GbmMesaDriverPriv {
@@ -444,7 +441,6 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 		if (version) {
 			gbm_mesa_drv->is_i915 = std::string(version->name) == "i915";
 			gbm_mesa_drv->is_nouveau = std::string(version->name) == "nouveau";
-			gbm_mesa_drv->is_amdgpu = std::string(version->name) == "amdgpu";
 			drmFreeVersion(version);
 		}
 
@@ -610,10 +606,8 @@ static uint32_t align_width_for_softpipe(uint32_t format, uint32_t width)
  * and the composer shows the whole buffer (its stride and size) on the plane. nouveau's cursor
  * plane takes only a square of 32 or 64 pixels: the pointer at its own size failed the composer's
  * test on every frame, and the GPU redrew the whole screen on every move of the mouse (#229). A
- * pointer larger than the plane keeps its size and is drawn by the GPU. Only on nouveau and amdgpu
- * for now: the other drivers keep their tested path. amdgpu's cursor plane shows the buffer at its
- * stride (a pointer's rows are padded to 256 bytes), so the padding showed as noise beside the
- * pointer on a Radeon R5 (#279).
+ * pointer larger than the plane keeps its size and is drawn by the GPU. Only on nouveau for now:
+ * the other drivers keep their tested path.
  *
  * The allocator and the mapper both ask here, with the size Android asked for, and get the same
  * answer: the process that draws the pointer must map the whole square. nouveau maps a buffer in
@@ -625,7 +619,7 @@ static uint32_t align_width_for_softpipe(uint32_t format, uint32_t width)
 static bool get_nouveau_cursor_size(const GbmMesaDriver &drv, uint64_t use_flags, uint32_t *width,
 				    uint32_t *height)
 {
-	if (!(drv.is_nouveau || drv.is_amdgpu) || !(use_flags & BO_USE_CURSOR))
+	if (!drv.is_nouveau || !(use_flags & BO_USE_CURSOR))
 		return false;
 
 	uint64_t cursor_width = 0;
