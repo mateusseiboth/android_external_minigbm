@@ -839,6 +839,16 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 	return 0;
 }
 
+/* A decoder's NV12 or P010 made by create_tiled_nv12(): two planes of one tiled R8 texture. */
+static bool is_tiled_decoder_bo(const struct bo *bo)
+{
+	const bool is_decoder_format =
+		bo->meta.format == DRM_FORMAT_NV12 || bo->meta.format == DRM_FORMAT_P010;
+	const bool is_tiled = bo->meta.format_modifier == I915_FORMAT_MOD_Y_TILED ||
+			      bo->meta.format_modifier == I915_FORMAT_MOD_4_TILED;
+	return is_decoder_format && is_tiled && bo->meta.strides[0] != 0;
+}
+
 static int gbm_mesa_gbm_bo_import(struct bo *bo)
 {
 	auto priv = (GbmMesaBoPriv *)bo->priv;
@@ -850,7 +860,13 @@ static int gbm_mesa_gbm_bo_import(struct bo *bo)
 	int s_height = bo->meta.height;
 	int s_width = bo->meta.width;
 	int s_stride = bo->meta.strides[0];
-	if (wr->get_gbm_format(s_format) == 0) {
+	if (is_tiled_decoder_bo(bo)) {
+		/* The R8 texture create_tiled_nv12() allocated, as wide as its pitch: imported as a 1D
+		 * buffer of 4096 bytes a row, Mesa detiled it with the wrong pitch (#281). */
+		s_width = s_stride;
+		s_height = bo->meta.total_size / s_stride;
+		s_format = DRM_FORMAT_R8;
+	} else if (wr->get_gbm_format(s_format) == 0) {
 		s_width = bo->meta.total_size;
 		s_height = 1;
 		s_format = DRM_FORMAT_R8;
