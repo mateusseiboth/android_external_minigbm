@@ -605,6 +605,28 @@ static uint32_t align_width_for_softpipe(uint32_t format, uint32_t width)
 }
 
 /*
+ * amdgpu's cursor plane takes a buffer whose width is its pitch in pixels: 64, 128 or 256
+ * (amdgpu_dm_plane_validate / dm_check_cursor_fb: fb->width == pitch). Mesa imports the pointer at
+ * Android's size and computes the linear pitch itself, ALIGN(width, 256 / bytes per pixel) = 64
+ * pixels (addrlib gfx10 pitchAlign). GFX10 (RX 5000) refuses to import a buffer with another pitch
+ * (ac_surface_override_offset_stride, require_equal_pitch), so the buffer is as wide as that
+ * pitch and keeps the pointer's height, instead of the plane's 256x256 (#282). A pointer whose
+ * aligned width the plane does not take (129 to 192 pixels, or over the plane) keeps its size and
+ * is drawn by the GPU.
+ */
+static bool get_amdgpu_cursor_size(uint64_t cursor_width, uint64_t cursor_height, uint32_t *width,
+				   uint32_t *height)
+{
+	const uint32_t pitch = ALIGN(*width, 64);
+	const bool isPlaneWidth = pitch == 64 || pitch == 128 || pitch == 256;
+	if (!isPlaneWidth || pitch > cursor_width || *height > cursor_height)
+		return false;
+
+	*width = pitch;
+	return true;
+}
+
+/*
  * The mouse pointer's buffer as big as the cursor plane takes (DRM_CAP_CURSOR_WIDTH and _HEIGHT),
  * as minigbm's i915, xe and virtgpu backends do: Android draws the pointer in the top left corner
  * and the composer shows the whole buffer (its stride and size) on the plane. nouveau's cursor
@@ -612,8 +634,8 @@ static uint32_t align_width_for_softpipe(uint32_t format, uint32_t width)
  * test on every frame, and the GPU redrew the whole screen on every move of the mouse (#229). A
  * pointer larger than the plane keeps its size and is drawn by the GPU. Only on nouveau and amdgpu
  * for now: the other drivers keep their tested path. amdgpu's cursor plane shows the buffer at its
- * stride (a pointer's rows are padded to 256 bytes), so the padding showed as noise beside the
- * pointer on a Radeon R5 (#279).
+ * stride, so the padding showed as noise beside the pointer on a Radeon R5 (#279): the buffer is
+ * cleared and sized by get_amdgpu_cursor_size.
  *
  * The allocator and the mapper both ask here, with the size Android asked for, and get the same
  * answer: the process that draws the pointer must map the whole square. nouveau maps a buffer in
@@ -622,8 +644,8 @@ static uint32_t align_width_for_softpipe(uint32_t format, uint32_t width)
  * of place, only the top of the pointer showed, and the writes ran past the end of the copy, into
  * whatever memory followed it (#237).
  */
-static bool get_nouveau_cursor_size(const GbmMesaDriver &drv, uint64_t use_flags, uint32_t *width,
-				    uint32_t *height)
+static bool get_cursor_plane_size(const GbmMesaDriver &drv, uint64_t use_flags, uint32_t *width,
+				   uint32_t *height)
 {
 	if (!(drv.is_nouveau || drv.is_amdgpu) || !(use_flags & BO_USE_CURSOR))
 		return false;
@@ -637,6 +659,9 @@ static bool get_nouveau_cursor_size(const GbmMesaDriver &drv, uint64_t use_flags
 
 	if (*width > cursor_width || *height > cursor_height)
 		return false;
+
+	if (drv.is_amdgpu)
+		return get_amdgpu_cursor_size(cursor_width, cursor_height, width, height);
 
 	*width = cursor_width;
 	*height = cursor_height;
@@ -684,7 +709,7 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	bool linear = unmask64(&use_flags, BO_USE_LINEAR);
 
 	/* The mouse pointer's buffer as big as nouveau's cursor plane takes (#229). */
-	bool cursor = get_nouveau_cursor_size(*drv, use_flags, &width, &height);
+	bool cursor = get_cursor_plane_size(*drv, use_flags, &width, &height);
 
 	struct alloc_args alloc_args = {
 		.gbm = drv->gbm_dev,
@@ -883,7 +908,7 @@ static int gbm_mesa_gbm_bo_import(struct bo *bo)
 	/* A pointer's buffer is mapped whole, as it was allocated. */
 	uint32_t cursor_width = s_width;
 	uint32_t cursor_height = s_height;
-	if (get_nouveau_cursor_size(*drv, bo->meta.use_flags, &cursor_width, &cursor_height)) {
+	if (get_cursor_plane_size(*drv, bo->meta.use_flags, &cursor_width, &cursor_height)) {
 		s_width = cursor_width;
 		s_height = cursor_height;
 	}
