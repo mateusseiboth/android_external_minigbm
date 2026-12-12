@@ -28,6 +28,7 @@ extern "C" {
 #include <algorithm>
 #include <set>
 #include <array>
+#include <atomic>
 #include <functional>
 #include <cutils/properties.h>
 #include <dlfcn.h>
@@ -131,6 +132,10 @@ struct GbmMesaDriver {
 	/* The GPU is AMD's on amdgpu, whose cursor plane takes a linear buffer as wide as its pitch, 64,
 	 * 128 or 256 pixels: the padding of a pointer's rows is shown too and must be transparent (#279). */
 	bool is_amdgpu = false;
+	/* The tiling a decoder frame was last allocated with (0 until one was). Mesa takes only the
+	 * tilings its GPU generation has: Tile4 from Meteor Lake on, Y before it (Tiger, Alder and
+	 * Raptor Lake). Asking for the other first failed and logged an error on every frame (#296). */
+	std::atomic<uint64_t> decoder_tiling{ 0 };
 };
 
 struct GbmMesaDriverPriv {
@@ -535,15 +540,27 @@ static bool is_ytiled_decoder_format(const GbmMesaDriver &drv, uint32_t format, 
 
 static int alloc_tiled_r8(const std::shared_ptr<GbmMesaDriver> &drv, struct alloc_args *args)
 {
+	/* The tiling that worked the last time goes first, then the others in order of preference. */
+	const uint64_t known = drv->decoder_tiling.load();
+	std::vector<uint64_t> tilings;
+	if (known != 0)
+		tilings.push_back(known);
+	for (uint64_t tiling : kDecoderTilings) {
+		if (tiling != known)
+			tilings.push_back(tiling);
+	}
+
 	int err = -EINVAL;
-	for (uint64_t modifier : kDecoderTilings) {
+	for (uint64_t modifier : tilings) {
 		args->use_modifier = true;
 		args->modifier = modifier;
 		err = drv->wrapper->alloc(args);
 		if (err)
 			continue;
-		if (args->out_modifier == modifier)
+		if (args->out_modifier == modifier) {
+			drv->decoder_tiling.store(modifier);
 			return 0;
+		}
 		close(args->out_fd);
 		err = -EINVAL;
 	}
