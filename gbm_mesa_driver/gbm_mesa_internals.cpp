@@ -37,6 +37,7 @@ extern "C" {
 #include <gbm.h>
 #include <glob.h>
 #include <iterator>
+#include <map>
 #include <linux/dma-buf.h>
 #include <log/log.h>
 #include <stdlib.h>
@@ -50,6 +51,7 @@ extern "C" {
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <vector>
+#include <virtgpu_drm.h>
 #include <vmwgfx_drm.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -297,23 +299,50 @@ static std::string find_panel_render_node()
 	return render_node;
 }
 
-/*
- * A render node that cannot render: VMware's SVGA (vmwgfx) with the VM's 3D acceleration off, as
- * VirtualBox's VMSVGA has it unless 3D is ticked (#211). Mesa's gbm on it falls back to
- * kms_swrast, whose dumb buffers a render node cannot create, and every allocation failed. Such a
- * PC draws in software on its KMS card, as one with no render node does (open_kms_only_node).
- */
-static bool is_render_node_without_3d(int fd, const std::string &drm_name)
+/* VMware's SVGA with the VM's 3D acceleration off, as VirtualBox's VMSVGA has it unless 3D is
+ * ticked (#211). */
+static bool is_vmwgfx_without_3d(int fd)
 {
-	if (drm_name != "vmwgfx")
-		return false;
-
 	struct drm_vmw_getparam_arg arg = {};
 	arg.param = DRM_VMW_PARAM_3D;
 	if (drmCommandWriteRead(fd, DRM_VMW_GET_PARAM, &arg, sizeof(arg)) != 0)
 		return false;
 
 	return arg.value == 0;
+}
+
+/* QEMU's virtio-gpu without virgl: Proxmox's "VirtIO-GPU" display, virtio-vga without gl=on
+ * (#358). The kernel gives it a render node all the same, and Mesa's virgl driver refuses it. */
+static bool is_virtio_gpu_without_3d(int fd)
+{
+	int has_3d = 0;
+	struct drm_virtgpu_getparam arg = {};
+	arg.param = VIRTGPU_PARAM_3D_FEATURES;
+	arg.value = (uint64_t)(uintptr_t)&has_3d;
+	if (drmIoctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &arg) != 0)
+		return false;
+
+	return has_3d == 0;
+}
+
+/* The virtual GPUs whose render node may be unable to render, with the question that tells. */
+static const std::map<std::string, bool (*)(int)> render_node_3d_checks = {
+	{ "vmwgfx", is_vmwgfx_without_3d },
+	{ "virtio_gpu", is_virtio_gpu_without_3d },
+};
+
+/*
+ * A render node that cannot render. Mesa's gbm on it falls back to kms_swrast, whose dumb buffers a
+ * render node cannot create, and every allocation failed. Such a PC draws in software on its KMS
+ * card, as one with no render node does (open_kms_only_node).
+ */
+static bool is_render_node_without_3d(int fd, const std::string &drm_name)
+{
+	const auto check = render_node_3d_checks.find(drm_name);
+	if (check == render_node_3d_checks.end())
+		return false;
+
+	return check->second(fd);
 }
 
 static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
