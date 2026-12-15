@@ -57,7 +57,9 @@ struct gbm_ops {
 
 	void (*free)(struct gbm_bo *bo);
 
-	void (*map)(struct gbm_bo *bo, int w, int h, void **addr, void **map_data, uint32_t *stride);
+	/* transfer_flags: GBM_BO_TRANSFER_READ and/or GBM_BO_TRANSFER_WRITE, what the lock does. */
+	void (*map)(struct gbm_bo *bo, int w, int h, uint32_t transfer_flags, void **addr,
+		    void **map_data, uint32_t *stride);
 
 	void (*unmap)(struct gbm_bo *bo, void *map_data);
 };

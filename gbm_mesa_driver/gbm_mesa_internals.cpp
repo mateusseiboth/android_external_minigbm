@@ -524,6 +524,12 @@ struct GbmMesaBoPriv {
 	 * has to stay inside it. */
 	int gbm_width = 0;
 	int gbm_height = 0;
+	/* The pitch gbm_bo was imported with: a map with another one is laid out wrong. */
+	uint32_t gbm_stride = 0;
+	/* Imported as a 4096 byte wide R8 texture (YUV, BLOB): see get_transfer_flags(). */
+	bool is_byte_layout = false;
+	/* The pitch mismatch is told once per buffer, not on every lock. */
+	bool stride_mismatch_logged = false;
 };
 
 static bool unmask64(uint64_t *value, uint64_t mask)
@@ -949,6 +955,7 @@ static int gbm_mesa_gbm_bo_import(struct bo *bo)
 		 */
 		s_height = DIV_ROUND_UP(s_width, 4096);
 		s_width = s_stride = 4096;
+		priv->is_byte_layout = true;
 	}
 
 	/* A pointer's buffer is mapped whole, as it was allocated. */
@@ -962,6 +969,7 @@ static int gbm_mesa_gbm_bo_import(struct bo *bo)
 	priv->drv = drv;
 	priv->gbm_width = s_width;
 	priv->gbm_height = s_height;
+	priv->gbm_stride = s_stride;
 	int fd = priv->fds[0].Get();
 	priv->gbm_bo = wr->import(drv->gbm_dev, fd, s_width, s_height, s_stride,
 				  bo->meta.format_modifier, s_format);
@@ -990,6 +998,32 @@ int gbm_mesa_bo_get_plane_fd(struct bo *bo, size_t plane)
 	return dup(((GbmMesaBoPriv *)bo->priv)->fds[plane].Get());
 }
 
+/*
+ * The transfer a lock asks Mesa for. A read of a buffer in video or write-combined memory goes
+ * through a copy: radeonsi makes a staging texture, blits the buffer into it and waits, and when
+ * the map also writes it blits the copy back at unmap. Every lock asked for both, so the camera
+ * HAL, which only writes its frames, paid two GPU blits and a wait on every frame, 30 a second
+ * (#351). A lock now gets only what it asked for.
+ *
+ * Only the 4096 byte wide R8 layout of YUV and BLOB buffers: its rows are 4096 bytes whether Mesa
+ * maps the buffer itself or a copy, and its CPU stride is the buffer's own. An RGB buffer the CPU
+ * draws in takes its stride from a read and write map made at allocation (needs_map_stride), and a
+ * driver that maps a write directly but a read through a copy gives the two different pitches
+ * (iris on a write-combined buffer): such buffers keep the map their stride came from.
+ */
+static uint32_t get_transfer_flags(const GbmMesaBoPriv &priv, uint32_t map_flags)
+{
+	if (!priv.is_byte_layout)
+		return GBM_BO_TRANSFER_READ | GBM_BO_TRANSFER_WRITE;
+
+	uint32_t flags = 0;
+	if (map_flags & BO_MAP_READ)
+		flags |= GBM_BO_TRANSFER_READ;
+	if (map_flags & BO_MAP_WRITE)
+		flags |= GBM_BO_TRANSFER_WRITE;
+	return flags;
+}
+
 void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 {
 	if (!(bo->meta.use_flags & BO_USE_SW_MASK)) {
@@ -1013,14 +1047,19 @@ void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 	/* Map the texture as it was imported: a YV12 or BLOB buffer is a 4096 wide R8 texture, and
 	 * a total_size x 1 region falls outside it, so Mesa refused the map. */
 	uint32_t mapped_stride = 0;
-	wr->map(priv->gbm_bo, priv->gbm_width, priv->gbm_height, &buf, &vma->priv, &mapped_stride);
+	wr->map(priv->gbm_bo, priv->gbm_width, priv->gbm_height, get_transfer_flags(*priv, map_flags),
+		&buf, &vma->priv, &mapped_stride);
 	if (buf != MAP_FAILED) {
 		/* The tiled decoder buffer has no stride from its allocation: the map's is the one. */
 		if (priv->map_stride == 0)
 			priv->map_stride = mapped_stride;
-		if (mapped_stride != bo->meta.strides[0])
-			drv_loge("The map has a pitch of %u bytes, the buffer's layout says %u",
-				 mapped_stride, bo->meta.strides[0]);
+		/* Compared with the pitch of the texture as imported: a YUV buffer of 1280 byte rows is
+		 * a 4096 byte wide R8 texture, and its map's 4096 is right (18.8k lines a call, #351). */
+		if (mapped_stride != priv->gbm_stride && !priv->stride_mismatch_logged) {
+			priv->stride_mismatch_logged = true;
+			drv_loge("The map has a pitch of %u bytes, the buffer was imported with %u",
+				 mapped_stride, priv->gbm_stride);
+		}
 	}
 
 	return buf;

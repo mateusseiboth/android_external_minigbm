@@ -211,14 +211,12 @@ static void gbm_free(struct gbm_bo *bo)
 	pthread_mutex_unlock(&gbm_lock);
 }
 
-static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_data,
-		    uint32_t *out_stride)
+static void gbm_map(struct gbm_bo *bo, int w, int h, uint32_t transfer_flags, void **addr,
+		    void **map_data, uint32_t *out_stride)
 {
-	int flags = GBM_BO_TRANSFER_READ | GBM_BO_TRANSFER_WRITE;
-
 	uint32_t stride = 0;
 	pthread_mutex_lock(&gbm_lock);
-	*addr = gbm_bo_map(bo, 0, 0, w, h, flags, &stride, map_data);
+	*addr = gbm_bo_map(bo, 0, 0, w, h, transfer_flags, &stride, map_data);
 	pthread_mutex_unlock(&gbm_lock);
 	*out_stride = stride;
 	/* gbm_bo_map returns NULL on failure, and minigbm only checks for MAP_FAILED: a NULL went
