@@ -299,6 +299,88 @@ static std::string find_panel_render_node()
 	return render_node;
 }
 
+/*
+ * The render nodes of the GPUs whose KMS card has a screen connected, of any kind. A desktop has no
+ * panel: with its monitor on the Intel iGPU and an NVIDIA card beside it, nouveau loads its GSP
+ * firmware, registers its render node last, and the last node allocated NVIDIA block-linear buffers
+ * that i915 refuses to scan out. Boot completed and the screen stayed black (#290).
+ */
+static std::set<std::string> find_screen_render_nodes()
+{
+	std::set<std::string> render_nodes;
+
+	open_drm_dev(true, [&](int fd, bool is_kms, std::string) -> bool {
+		if (!is_kms || !has_connected_screen(fd))
+			return false;
+
+		char *name = drmGetRenderDeviceNameFromFd(fd);
+		if (name)
+			render_nodes.insert(name);
+		free(name);
+		return false;
+	});
+
+	return render_nodes;
+}
+
+static size_t count_render_nodes()
+{
+	glob_t glob_buf;
+	memset(&glob_buf, 0, sizeof(glob_buf));
+	size_t count = glob("/dev/dri/renderD*", 0, NULL, &glob_buf) ? 0 : glob_buf.gl_pathc;
+	globfree(&glob_buf);
+	return count;
+}
+
+/* The render node pc-gpu-power.sh chose at boot (vendor.pc.gpu.render_node), empty when unset. */
+static std::string read_published_render_node()
+{
+	char node[PROPERTY_VALUE_MAX] = {};
+	property_get("vendor.pc.gpu.render_node", node, "");
+	return node;
+}
+
+/* The render nodes gralloc may allocate on, and why. Empty: any node. */
+struct RenderNodeChoice {
+	std::set<std::string> nodes;
+	const char *reason;
+};
+
+/*
+ * The GPU that shows the picture renders it: the one that drives the laptop's own panel; else the
+ * one pc-gpu-power.sh published at boot, which a monitor plugged in or out later does not move, so
+ * every process allocates on the GPU the first one chose; else the GPUs with a connected screen;
+ * else any. Of the nodes allowed, the last one wins, as it always did.
+ */
+static RenderNodeChoice choose_render_nodes()
+{
+	const std::string panel_node = find_panel_render_node();
+	if (!panel_node.empty())
+		return { { panel_node }, "panel" };
+
+	const std::string published_node = read_published_render_node();
+	if (!published_node.empty())
+		return { { published_node }, "published" };
+
+	/* One render node: nothing to choose. */
+	if (count_render_nodes() < 2)
+		return { {}, "only" };
+
+	auto screen_nodes = find_screen_render_nodes();
+	if (!screen_nodes.empty())
+		return { std::move(screen_nodes), "screen" };
+
+	return { {}, "last" };
+}
+
+static std::string join_render_nodes(const std::set<std::string> &nodes)
+{
+	std::string joined;
+	for (const auto &node : nodes)
+		joined += (joined.empty() ? "" : ",") + node;
+	return joined;
+}
+
 /* VMware's SVGA with the VM's 3D acceleration off, as VirtualBox's VMSVGA has it unless 3D is
  * ticked (#211). */
 static bool is_vmwgfx_without_3d(int fd)
@@ -345,12 +427,16 @@ static bool is_render_node_without_3d(int fd, const std::string &drm_name)
 	return check->second(fd);
 }
 
-static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
+/*
+ * Opens, in *out_gpu_fd, the last render node that can render among `allowed` (among all of them
+ * when it is empty). Returns whether that GPU needs a separate display controller's KMS card.
+ */
+static bool open_render_gpu(const std::set<std::string> &allowed, UniqueFd *out_gpu_fd,
+			    std::string *out_gpu_name)
 {
 	UniqueFd gpu_fd;
 	bool separate_dc = false;
 	std::string gpu_name;
-	const std::string panel_node = find_panel_render_node();
 
 	open_drm_dev(false, [&](int fd, bool is_kms, std::string drm_name) -> bool {
 		if (separate_dc)
@@ -361,11 +447,11 @@ static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 			return false;
 		}
 
-		if (!panel_node.empty()) {
+		if (!allowed.empty()) {
 			char *name = drmGetRenderDeviceNameFromFd(fd);
-			bool is_panel_gpu = name && panel_node == name;
+			bool is_allowed = name && allowed.count(name);
 			free(name);
-			if (!is_panel_gpu)
+			if (!is_allowed)
 				return false;
 		}
 
@@ -380,8 +466,23 @@ static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
 	});
 
 	*out_gpu_fd = std::move(gpu_fd);
+	*out_gpu_name = gpu_name;
 
-	drv_logi("Found GPU %s (panel node \"%s\")\n", gpu_name.c_str(), panel_node.c_str());
+	return separate_dc;
+}
+
+static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd)
+{
+	const RenderNodeChoice choice = choose_render_nodes();
+	std::string gpu_name;
+
+	bool separate_dc = open_render_gpu(choice.nodes, out_gpu_fd, &gpu_name);
+	/* The chosen node cannot render, or went away: any node, as without a choice. */
+	if (!*out_gpu_fd && !choice.nodes.empty())
+		separate_dc = open_render_gpu({}, out_gpu_fd, &gpu_name);
+
+	drv_logi("Found GPU %s (%s node \"%s\")\n", gpu_name.c_str(), choice.reason,
+		 join_render_nodes(choice.nodes).c_str());
 
 	return separate_dc;
 }
