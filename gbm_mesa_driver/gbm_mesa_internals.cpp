@@ -880,7 +880,8 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	/* Alignment for RPI4 CSI camera. Since we do not care about other cameras, keep this
 	 * globally for now.
 	 * TODO: Create/use constraints table for camera/codecs */
-	if (unmask64(&use_flags, BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE)) {
+	const bool camera = unmask64(&use_flags, BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE);
+	if (camera) {
 		scanout_strong = true;
 		alloc_args.use_scanout = true;
 		alloc_args.width = ALIGN(alloc_args.width, 32);
@@ -911,7 +912,14 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		 * planes and radeonsi could not import it as an EGLImage ("Could not create EGL
 		 * image", SurfaceFlinger abort). A multiple of 256 bytes fixes both pitches and
 		 * keeps the UV plane offset (stride * height) aligned. */
-		if (format == DRM_FORMAT_NV12)
+		/* A camera writes NV12 with its own pitch, by DMA, with the chroma plane right after
+		 * the luma rows: Intel's IPU3 ImgU (ipu3-imgu) with lines of ALIGN(width, 64) bytes. Its
+		 * frames went into a 256 byte pitch (1792 bytes for 1600 pixels, 768 for 640) and came
+		 * out as slanted stripes (#466). On an Intel GPU, which takes a 64 byte pitch (Mesa,
+		 * the display), a camera buffer gets the camera's pitch. */
+		if (format == DRM_FORMAT_NV12 && camera && drv->is_i915)
+			alloc_args.width = ALIGN(alloc_args.width, 64);
+		else if (format == DRM_FORMAT_NV12)
 			alloc_args.width = ALIGN(alloc_args.width, 256);
 		/* P010 is NV12 with two bytes a sample (and a pitch of twice the width): the same
 		 * 256 byte pitch is 128 pixels. HEVC Main 10 decodes into it. */
