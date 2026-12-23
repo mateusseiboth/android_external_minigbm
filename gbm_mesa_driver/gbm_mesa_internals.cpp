@@ -661,9 +661,12 @@ static bool is_format_supported(uint32_t format)
  * frame (#215). On i915 a decoder's NV12 is a tiled R8 texture as wide as the pitch, the chroma plane
  * starting at a tile row (32 lines), and the modifier tells every reader (iHD, Mesa, the display) the
  * same layout. The tiling is Y up to Tiger Lake and Tile4 from Meteor Lake on, where Mesa refuses Y-tiled: both have 128 byte by 32 line tiles, so the layout below holds for both.
- * Buffers the CPU reads are tiled too (an app that takes the frames as ByteBuffers, #281): the
- * mapper imports them as the R8 texture they are, and Mesa's map detiles it into rows of the same
- * pitch, so the planes sit where the layout says. The decoder never wrote linear anyway.
+ * Only the decoder buffers for the screen are tiled (BO_USE_SCANOUT, from HW_COMPOSER: a SurfaceView's
+ * buffer queue, and the buffers the Codec2 HAL decodes into). An app's buffers (a SurfaceTexture, an
+ * ImageReader, ByteBuffers) are linear, the layout every reader takes; the Codec2 HAL decodes their
+ * frames into a tiled buffer of its own and the video processor copies them across (#125). A tiled
+ * buffer the CPU maps (#281) is imported as the R8 texture it is, and Mesa's map detiles it into rows
+ * of the same pitch, so the planes sit where the layout says.
  */
 static const uint64_t kDecoderTilings[] = { I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED };
 
@@ -672,7 +675,8 @@ static const uint64_t kDecoderTilings[] = { I915_FORMAT_MOD_4_TILED, I915_FORMAT
 static bool is_ytiled_decoder_format(const GbmMesaDriver &drv, uint32_t format, uint64_t use_flags)
 {
 	return drv.is_i915 && (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) &&
-	       (use_flags & BO_USE_HW_VIDEO_DECODER) && !(use_flags & BO_USE_HW_VIDEO_ENCODER);
+	       (use_flags & BO_USE_HW_VIDEO_DECODER) && (use_flags & BO_USE_SCANOUT) &&
+	       !(use_flags & BO_USE_HW_VIDEO_ENCODER);
 }
 
 static int alloc_tiled_r8(const std::shared_ptr<GbmMesaDriver> &drv, struct alloc_args *args)
