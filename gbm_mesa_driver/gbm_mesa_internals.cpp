@@ -780,6 +780,20 @@ static bool get_amdgpu_cursor_size(uint64_t cursor_width, uint64_t cursor_height
 }
 
 /*
+ * The largest cursor plane on which an amdgpu pointer is the plane's square. A display engine
+ * before DCN (DCE 6 to 12: GCN 1 to Vega, the Radeon R5, RX 400 and RX 500) has no cursor pitch:
+ * the display core programs only CUR_SIZE and the address (dce_ipp_cursor_set_attributes), and
+ * the hardware draws a pointer that is not as tall as the plane squashed to half its height,
+ * with its hotspot off, though amdgpu accepts any height. It showed as garbage around the pointer
+ * on DCE 8.3 (#279) and as a pointer cut in half on an RX 570, DCE 11.2 (#504); Polaris 11 does
+ * the same under X (xorg/xserver#1922). amdgpu's X driver, Mutter and KWin always give it the
+ * plane's square. Every DCE reports 64 or 128 pixels and Mesa on its GPUs (GFX6 to 9) takes a
+ * linear buffer wider than its own pitch; DCN reports 256, or 64 on DCN 3.2 and 4 (RX 7000 and
+ * 9000), where the square of 64 keeps Mesa's pitch.
+ */
+static constexpr uint64_t kAmdgpuSquareCursorMax = 128;
+
+/*
  * The mouse pointer's buffer as big as the cursor plane takes (DRM_CAP_CURSOR_WIDTH and _HEIGHT),
  * as minigbm's i915, xe and virtgpu backends do: Android draws the pointer in the top left corner
  * and the composer shows the whole buffer (its stride and size) on the plane. nouveau's cursor
@@ -788,7 +802,8 @@ static bool get_amdgpu_cursor_size(uint64_t cursor_width, uint64_t cursor_height
  * pointer larger than the plane keeps its size and is drawn by the GPU. Only on nouveau and amdgpu
  * for now: the other drivers keep their tested path. amdgpu's cursor plane shows the buffer at its
  * stride, so the padding showed as noise beside the pointer on a Radeon R5 (#279): the buffer is
- * cleared and sized by get_amdgpu_cursor_size.
+ * cleared, and sized by get_amdgpu_cursor_size on a cursor plane larger than
+ * kAmdgpuSquareCursorMax.
  *
  * The allocator and the mapper both ask here, with the size Android asked for, and get the same
  * answer: the process that draws the pointer must map the whole square. nouveau maps a buffer in
@@ -813,7 +828,7 @@ static bool get_cursor_plane_size(const GbmMesaDriver &drv, uint64_t use_flags, 
 	if (*width > cursor_width || *height > cursor_height)
 		return false;
 
-	if (drv.is_amdgpu)
+	if (drv.is_amdgpu && cursor_width > kAmdgpuSquareCursorMax)
 		return get_amdgpu_cursor_size(cursor_width, cursor_height, width, height);
 
 	*width = cursor_width;
