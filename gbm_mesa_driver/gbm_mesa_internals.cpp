@@ -36,8 +36,10 @@ extern "C" {
 #include <fcntl.h>
 #include <gbm.h>
 #include <glob.h>
+#include <i915_drm.h>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <linux/dma-buf.h>
 #include <log/log.h>
 #include <stdlib.h>
@@ -138,6 +140,13 @@ struct GbmMesaDriver {
 	 * tilings its GPU generation has: Tile4 from Meteor Lake on, Y before it (Tiger, Alder and
 	 * Raptor Lake). Asking for the other first failed and logged an error on every frame (#296). */
 	std::atomic<uint64_t> decoder_tiling{ 0 };
+	/* A DRM file of its own for the CPU maps of i915 buffers (map_i915_direct()). Mesa's gbm
+	 * device shares gbm_node_fd's file, and a GEM handle taken and closed there could be one
+	 * Mesa holds. Empty when the GPU is not i915's. */
+	UniqueFd map_node_fd;
+	/* Taking a handle, mapping it and closing it is one step: two imports of a buffer in one
+	 * process get the same handle on map_node_fd. */
+	std::mutex map_lock;
 };
 
 struct GbmMesaDriverPriv {
@@ -514,6 +523,20 @@ static UniqueFd open_kms_only_node()
 	return kms_fd;
 }
 
+/* A new file on the render node of the GPU behind fd. Empty when it has none. */
+static UniqueFd open_render_node_of(int fd)
+{
+	char *name = drmGetRenderDeviceNameFromFd(fd);
+	if (!name)
+		return UniqueFd();
+
+	UniqueFd node(open(name, O_RDWR | O_CLOEXEC));
+	if (!node)
+		drv_loge("Failed to open %s for CPU maps: %s", name, strerror(errno));
+	free(name);
+	return node;
+}
+
 static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver *drv,
 								  bool mapper_sphal)
 {
@@ -582,6 +605,9 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 			gbm_mesa_drv->is_amdgpu = std::string(version->name) == "amdgpu";
 			drmFreeVersion(version);
 		}
+
+		if (gbm_mesa_drv->is_i915)
+			gbm_mesa_drv->map_node_fd = open_render_node_of(gbm_mesa_drv->gbm_node_fd.Get());
 
 		gbm_mesa_drv->gbm_dev =
 		    gbm_mesa_drv->wrapper->dev_create(gbm_mesa_drv->gbm_node_fd.Get());
@@ -1167,6 +1193,11 @@ struct GbmMesaMapping {
 	uint8_t *rows = nullptr;
 	size_t rows_size = 0;
 	bool write_back = false;
+	/* A map of the buffer's own pages (map_i915_direct()), not Mesa's: munmap()ed at unmap. */
+	void *direct_addr = nullptr;
+	size_t direct_size = 0;
+	/* The DMA_BUF_SYNC_* access to end at unmap (write-back maps), 0 for write-combined ones. */
+	uint64_t sync_flags = 0;
 };
 
 static void copy_rows(uint8_t *dst, uint32_t dst_stride, const uint8_t *src, uint32_t src_stride,
@@ -1201,6 +1232,118 @@ static void *map_with_buffer_stride(const GbmMesaBoPriv &priv, struct vma *vma,
 	return rows;
 }
 
+/* Waits for the GPU, moves the object to the domain the map works in and maps it. */
+static void *map_i915_handle(int fd, uint32_t handle, bool is_cached, struct bo *bo,
+			     uint32_t map_flags, GbmMesaMapping *mapping)
+{
+	auto priv = (GbmMesaBoPriv *)bo->priv;
+	const bool is_read = map_flags & BO_MAP_READ;
+	const bool is_write = map_flags & BO_MAP_WRITE;
+	const bool is_encoder_input = bo->meta.use_flags & BO_USE_HW_VIDEO_ENCODER;
+	if (!is_cached && is_read && !is_encoder_input)
+		return nullptr;
+
+	/* A write-back map syncs through the dma-buf, which also waits for other devices' fences;
+	 * a write-combined one moves the object to the WC domain, without the CPU cache flushes of
+	 * the dma-buf's CPU domain. */
+	struct dma_buf_sync sync = {
+		.flags = (is_read ? DMA_BUF_SYNC_READ : 0u) | (is_write ? DMA_BUF_SYNC_WRITE : 0u),
+	};
+	struct dma_buf_sync start = { .flags = sync.flags | DMA_BUF_SYNC_START };
+	struct drm_i915_gem_set_domain domain = {
+		.handle = handle,
+		.read_domains = I915_GEM_DOMAIN_WC,
+		.write_domain = is_write ? I915_GEM_DOMAIN_WC : 0u,
+	};
+	const int sync_fd = priv->fds[0].Get();
+	const bool is_synced = is_cached ? drmIoctl(sync_fd, DMA_BUF_IOCTL_SYNC, &start) == 0
+					 : drmIoctl(fd, DRM_IOCTL_I915_GEM_SET_DOMAIN, &domain) == 0;
+	if (!is_synced)
+		return nullptr;
+
+	struct drm_i915_gem_mmap_offset offset = {
+		.handle = handle,
+		.flags = static_cast<__u64>(is_cached ? I915_MMAP_OFFSET_WB : I915_MMAP_OFFSET_WC),
+	};
+	void *addr = MAP_FAILED;
+	if (drmIoctl(fd, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &offset) == 0)
+		addr = mmap(nullptr, bo->meta.total_size, drv_get_prot(map_flags), MAP_SHARED, fd,
+			    offset.offset);
+
+	if (addr == MAP_FAILED) {
+		struct dma_buf_sync end = { .flags = sync.flags | DMA_BUF_SYNC_END };
+		if (is_cached)
+			drmIoctl(sync_fd, DMA_BUF_IOCTL_SYNC, &end);
+		return nullptr;
+	}
+
+	mapping->direct_addr = addr;
+	mapping->direct_size = bo->meta.total_size;
+	mapping->sync_flags = is_cached ? sync.flags : 0;
+	return addr;
+}
+
+/*
+ * A CPU map of an i915 buffer straight on its pages, the way minigbm's i915 backend maps, instead
+ * of through Mesa. iris maps a buffer it imported (every buffer of another process) through a
+ * staging copy: it does not know how the exporter caches it, so the import gets IRIS_MMAP_NONE
+ * (iris_bo_import_dmabuf), and the copy is written back into the buffer only at unmap, by a blit
+ * nobody waits for. Codec2 keeps an encoder's input mapped until after the component has the frame
+ * (MediaCodec drops the buffer after queueInputBuffer), so the hardware H.264 encoder sometimes
+ * read a buffer the blit had not filled yet: green frames in Messenger video calls (#558).
+ *
+ * The kernel says how the GPU reads the object (I915_GEM_GET_CACHING). Through the LLC (cached,
+ * the default on LLC parts): a write-back map is coherent with it and fast to read. Uncached (no
+ * LLC, or once displayed): a write-combined map, whose writes reach memory by the next locked
+ * instruction. Reading write-combined memory is slow, so a lock that reads an uncached buffer stays
+ * on Mesa's path, except an encoder's input, which the CPU fills and the encoder reads.
+ *
+ * Linear buffers only: Mesa detiles a tiled one. NULL when the buffer cannot be mapped this way (no
+ * i915, discrete memory, which takes only fixed maps), and Mesa's path is taken.
+ */
+static void *map_i915_direct(GbmMesaDriver &drv, struct bo *bo, struct vma *vma,
+			     uint32_t map_flags, GbmMesaMapping *mapping)
+{
+	auto priv = (GbmMesaBoPriv *)bo->priv;
+	const bool is_linear = bo->meta.format_modifier == DRM_FORMAT_MOD_LINEAR ||
+			       bo->meta.format_modifier == DRM_FORMAT_MOD_INVALID;
+	if (!drv.map_node_fd || !is_linear || !priv->fds[0])
+		return nullptr;
+
+	const int fd = drv.map_node_fd.Get();
+	std::lock_guard<std::mutex> lock(drv.map_lock);
+	uint32_t handle = 0;
+	if (drmPrimeFDToHandle(fd, priv->fds[0].Get(), &handle) != 0)
+		return nullptr;
+
+	void *addr = nullptr;
+	struct drm_i915_gem_caching caching = { .handle = handle };
+	if (drmIoctl(fd, DRM_IOCTL_I915_GEM_GET_CACHING, &caching) == 0)
+		addr = map_i915_handle(fd, handle, caching.caching == I915_CACHING_CACHED, bo, map_flags,
+				       mapping);
+
+	/* The map holds the object: the handle is not needed past this point. */
+	struct drm_gem_close close_arg = { .handle = handle };
+	drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_arg);
+	if (!addr)
+		return nullptr;
+
+	vma->length = bo->meta.total_size;
+	return addr;
+}
+
+static void unmap_i915_direct(struct bo *bo, GbmMesaMapping *mapping)
+{
+	auto priv = (GbmMesaBoPriv *)bo->priv;
+	if (mapping->sync_flags) {
+		struct dma_buf_sync sync = { .flags = mapping->sync_flags | DMA_BUF_SYNC_END };
+		drmIoctl(priv->fds[0].Get(), DMA_BUF_IOCTL_SYNC, &sync);
+	}
+	/* Write-combined stores are in memory before the GPU is told to read. */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	munmap(mapping->direct_addr, mapping->direct_size);
+}
+
 void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 {
 	if (!(bo->meta.use_flags & BO_USE_SW_MASK)) {
@@ -1209,12 +1352,22 @@ void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 	}
 
 	auto priv = (GbmMesaBoPriv *)bo->priv;
+	auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
+	if (drv == nullptr)
+		return MAP_FAILED;
+
+	auto direct = std::make_unique<GbmMesaMapping>();
+	void *direct_addr = map_i915_direct(*drv, bo, vma, map_flags, direct.get());
+	if (direct_addr) {
+		vma->priv = direct.release();
+		return direct_addr;
+	}
+
 	if (!priv->gbm_bo) {
 		if (gbm_mesa_gbm_bo_import(bo) != 0)
 			return MAP_FAILED;
 	}
 
-	auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
 	auto wr = drv->wrapper;
 
 	vma->length = bo->meta.total_size;
@@ -1271,6 +1424,13 @@ int gbm_mesa_bo_unmap(struct bo *bo, struct vma *vma)
 
 	auto priv = (GbmMesaBoPriv *)bo->priv;
 	auto mapping = (GbmMesaMapping *)vma->priv;
+	if (mapping != nullptr && mapping->direct_addr != nullptr) {
+		unmap_i915_direct(bo, mapping);
+		delete mapping;
+		vma->priv = nullptr;
+		return 0;
+	}
+
 	if (mapping == nullptr || priv->gbm_bo == nullptr) {
 		drv_loge("Buffer internal state is invalid");
 		return -EINVAL;
