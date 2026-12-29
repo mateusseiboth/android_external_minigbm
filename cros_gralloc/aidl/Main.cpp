@@ -11,10 +11,18 @@
 #include <android/binder_process.h>
 #include <log/log.h>
 
+#include <cstdlib>
+
 using aidl::android::hardware::graphics::allocator::impl::Allocator;
 
 int main(int /*argc*/, char** /*argv*/) {
     ALOGI("Minigbm AIDL allocator starting up...");
+
+    // This process serves IAllocator, so libui's GraphicBufferMapper cannot work in it: libui
+    // looks the allocator up, gets this process's own binder back and aborts on "gralloc-mapper
+    // is missing". Mesa's Vulkan drivers build one for their gralloc when gbm runs Zink (#682).
+    // Set before the first allocation loads Mesa.
+    setenv("MESA_GRALLOC_NO_IMAPPER", "1", 1);
 
     // same as SF main thread
     struct sched_param param = {0};
