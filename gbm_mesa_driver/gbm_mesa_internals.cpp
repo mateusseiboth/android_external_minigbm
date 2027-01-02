@@ -537,6 +537,30 @@ static UniqueFd open_render_node_of(int fd)
 	return node;
 }
 
+/*
+ * The allocator's buffers on AMD carry no DCC (#792). radeonsi gives every shared texture DCC and
+ * keeps it on export unless the buffer is a scanout one (si_texture_get_handle drops it for those),
+ * so the buffers apps render into and sample, such as Chrome's GPU canvas (GPU_SAMPLED_IMAGE |
+ * GPU_COLOR_OUTPUT), went out compressed, described only by the BO metadata under
+ * DRM_FORMAT_MOD_INVALID. Each process and each EGLImage or VkImage of the buffer keeps its own
+ * fast clear state, and Raven/Picasso (GFX9 without DCC constant encoding) needs a fast clear
+ * eliminate the other side never does: YouTube's ambient canvas in Chrome showed one magenta 8x8
+ * block (one DCC key, 256 bytes) in every 32x32 tile, with radeonsi and with RADV. ChromeOS's
+ * amdgpu backend leaves out every modifier with a DCC plane too. The flag only changes textures
+ * this process creates, the allocator's, never an app's. A value set in AMD_DEBUG or
+ * debug.mesa.amd.debug is kept.
+ */
+static void disable_amd_allocator_dcc()
+{
+	char property[PROPERTY_VALUE_MAX] = "";
+	const char *current = getenv("AMD_DEBUG");
+	if (!current && property_get("debug.mesa.amd.debug", property, "") > 0)
+		current = property;
+
+	std::string value = current && *current ? std::string(current) + ",nodcc" : "nodcc";
+	setenv("AMD_DEBUG", value.c_str(), 1);
+}
+
 static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver *drv,
 								  bool mapper_sphal)
 {
@@ -608,6 +632,10 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 
 		if (gbm_mesa_drv->is_i915)
 			gbm_mesa_drv->map_node_fd = open_render_node_of(gbm_mesa_drv->gbm_node_fd.Get());
+
+		/* Before Mesa's screen reads it. An app's mapper keeps the app's DCC. */
+		if (gbm_mesa_drv->is_amdgpu && !mapper_sphal)
+			disable_amd_allocator_dcc();
 
 		gbm_mesa_drv->gbm_dev =
 		    gbm_mesa_drv->wrapper->dev_create(gbm_mesa_drv->gbm_node_fd.Get());
